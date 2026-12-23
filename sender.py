@@ -59,6 +59,8 @@ class Sender:
         self.service_announcer = None
         self.handshake_socket = None
         self.connected_clients = {}
+        self.receipts = []
+        self.delivery_confirmed = False
         self.clients_lock = threading.Lock()
         
         self.transmission_start_event = threading.Event()
@@ -88,7 +90,33 @@ class Sender:
             except socket.error: pass
             finally: self.handshake_socket.close()
         
-        self.status_callback("Sesión cancelada.")
+        if was_active:
+            self.status_callback("Sesión cancelada.")
+        self._close_receipts()
+
+    def _close_receipts(self):
+        with self.clients_lock:
+            for conn in self.receipts:
+                conn.close()
+            self.receipts.clear()
+
+    def _check_delivery(self):
+        # Un único plazo para todos los receptores del lobby.
+        deadline = time.monotonic() + 60
+        confirmed = 0
+        with self.clients_lock:
+            connections = self.receipts.copy()
+        for conn in connections:
+            try:
+                conn.settimeout(max(0, deadline - time.monotonic()))
+                if conn.recv(1) == b'1':
+                    confirmed += 1
+            except OSError:
+                pass
+        self.delivery_confirmed = bool(connections) and confirmed == len(connections)
+        if self.is_active:
+            result = "Entrega confirmada" if self.delivery_confirmed else "Entrega sin confirmar"
+            self.status_callback(f"{result}. Recepciones verificadas: {confirmed}/{len(connections)}.")
 
     def _send_cancellation_message(self):
         cancel_packet = {"type": "cancel", "session_id": self.session_id}
@@ -102,15 +130,22 @@ class Sender:
             print(f"Error enviando mensaje de cancelación: {e}")
 
     def _session_lifecycle(self):
-        self.service_announcer = ServiceAnnouncer(self.session_id, self.session_name, HANDSHAKE_PORT, self.username)
-        self.service_announcer.start()
-        
-        if self.multiclient_mode: self._run_multiclient_lobby()
-        else: self._run_single_client_session()
-        
-        if self.service_announcer: self.service_announcer.stop()
-        self.is_active = False
-        self.transmission_started = False
+        try:
+            self.service_announcer = ServiceAnnouncer(self.session_id, self.session_name, HANDSHAKE_PORT, self.username)
+            self.service_announcer.start()
+            if self.multiclient_mode:
+                self._run_multiclient_lobby()
+            else:
+                self._run_single_client_session()
+        except Exception as e:
+            self.status_callback(f"Error al iniciar el envío: {e}")
+        finally:
+            if self.service_announcer:
+                self.service_announcer.stop()
+            if not self.multiclient_mode or not self.transmission_started:
+                self._close_receipts()
+                self.is_active = False
+                self.transmission_started = False
 
     def _run_single_client_session(self):
         self.status_callback("Esperando a que un receptor se conecte...")
@@ -123,12 +158,12 @@ class Sender:
             self._transmit_file()
 
     def _run_multiclient_lobby(self):
-        self.transmission_start_event.clear()
         self.handshake_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.handshake_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             self.handshake_socket.bind(('', HANDSHAKE_PORT))
             self.handshake_socket.listen()
+            self.handshake_socket.settimeout(0.5)
             self.status_callback("Lobby abierto. Esperando conexiones...")
             while self.is_active and not self.transmission_started:
                 try:
@@ -138,6 +173,8 @@ class Sender:
                         break
                     handler_thread = threading.Thread(target=self._handle_client_connection, args=(conn, addr)); handler_thread.daemon = True
                     handler_thread.start()
+                except socket.timeout:
+                    continue
                 except socket.error: break
         finally:
             if self.handshake_socket: self.handshake_socket.close()
@@ -152,6 +189,9 @@ class Sender:
             username = request.get('username', f'Cliente {addr[0]}')
             
             with self.clients_lock:
+                if self.transmission_started or not self.is_active:
+                    return
+                self.receipts.append(conn.dup())
                 self.connected_clients[client_id] = {'username': username}
             
             if self.client_connected_callback:
@@ -176,9 +216,9 @@ class Sender:
                 self.client_disconnected_callback(client_id)
 
     def start_transmission(self):
-        if not self.multiclient_mode or self.transmission_started: return
-        self.transmission_started = True
+        if not self.is_active or not self.multiclient_mode or self.transmission_started: return
         if self.service_announcer: self.service_announcer.update_status('busy')
+        self.transmission_started = True
         self.status_callback("Cerrando lobby e iniciando transmisión...")
         self.transmission_start_event.set()
         time.sleep(0.5) 
@@ -194,8 +234,10 @@ class Sender:
             with conn:
                 if not self.is_active: return None
                 request = json.loads(conn.recv(1024).decode('utf-8'))
-                conn.sendall(b'ACK_SINGLE')
-                if request.get('session_id') == self.session_id: return request
+                if request.get('session_id') == self.session_id:
+                    self.receipts.append(conn.dup())
+                    conn.sendall(b'ACK_SINGLE')
+                    return request
             return None
         except Exception: return None
         finally:
@@ -302,19 +344,21 @@ class Sender:
                     bytes_processed = min(end_seq * self.CHUNK_SIZE, file_size)
                     self.progress_callback(bytes_processed, file_size)
 
-            if self.is_active: 
-                print("[SND] Transmisión completada. Enviando EOF.")
-                self.status_callback("Transmisión completada.")
-            
-        except Exception as e:
-            if self.is_active: self.status_callback(f"Error en transmisión: {e}")
-        finally:
             if self.is_active:
+                self.status_callback("Esperando confirmación de los receptores...")
                 eof_packet = {"type": "eof", "session_id": self.session_id}
                 for _ in range(5):
-                    if multicast_socket: multicast_socket.sendto(json.dumps(eof_packet).encode('utf-8'), (MULTICAST_GROUP, MULTICAST_PORT))
+                    multicast_socket.sendto(json.dumps(eof_packet).encode('utf-8'), (MULTICAST_GROUP, MULTICAST_PORT))
                     time.sleep(0.1)
-            
+                self._check_delivery()
+        except Exception as e:
+            if self.is_active:
+                self.status_callback(f"Error en transmisión: {e}")
+                self._send_cancellation_message()
+        finally:
+            self._close_receipts()
+            if self.service_announcer:
+                self.service_announcer.stop()
             if multicast_socket: multicast_socket.close()
             if nack_socket: nack_socket.close()
             self.is_active = self.transmission_started = False

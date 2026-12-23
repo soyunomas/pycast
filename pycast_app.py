@@ -9,7 +9,7 @@ import argparse
 import sys
 import time
 import shutil
-import zipfile
+import tempfile
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
 from sender import Sender, HANDSHAKE_PORT
@@ -19,8 +19,23 @@ from config_manager import load_config, save_config, get_default_config, CONFIG_
 
 # --- INICIO: LÓGICA Y FUNCIONES AUXILIARES PARA EL MODO CLI ---
 
-# Extensión para archivos de carpetas comprimidas
-FOLDER_PACKAGE_EXTENSION = ".pycast.zip"
+def _pack_folder(folder):
+    folder = os.path.abspath(folder)
+    parent, name = os.path.split(folder)
+    if not name:
+        raise ValueError("Selecciona una carpeta que no sea la raíz.")
+    # El ZIP nunca debe formar parte de la carpeta que se está comprimiendo.
+    temp_dir = tempfile.gettempdir()
+    if (os.path.realpath(temp_dir) + os.sep).startswith(os.path.realpath(folder) + os.sep):
+        temp_dir = parent
+    with tempfile.NamedTemporaryFile(dir=temp_dir, suffix=".pycast.zip", delete=False) as tmp:
+        path = tmp.name
+    try:
+        return shutil.make_archive(path[:-4], 'zip', root_dir=parent, base_dir=name)
+    except BaseException:
+        os.remove(path)
+        raise
+
 
 def _cli_print_progress(bytes_processed, total_bytes):
     """Muestra una barra de progreso en la terminal."""
@@ -42,41 +57,20 @@ def run_cli_sender(args, config):
     """Ejecuta la lógica del emisor en modo CLI."""
     if not os.path.exists(args.file_path):
         print(f"Error: La ruta '{args.file_path}' no existe.")
-        return
+        return 1
 
-    file_to_send = args.file_path
+    file_to_send = os.path.abspath(args.file_path)
     temp_zip_path = None
 
     try:
         if os.path.isdir(file_to_send):
             print(f"La ruta es una carpeta. Comprimiendo '{os.path.basename(file_to_send)}'...")
             
-            # --- CORRECCIÓN PARA INCLUIR CARPETA RAÍZ EN EL ZIP ---
-            # Se usan rutas absolutas para que shutil.make_archive funcione correctamente
-            # independientemente del directorio de trabajo actual.
-            folder_to_zip = os.path.abspath(file_to_send)
-            base_name = os.path.basename(folder_to_zip)
-            parent_dir = os.path.dirname(folder_to_zip)
-            
-            # El nombre base del archivo zip se genera en el directorio original para evitar conflictos.
-            zip_base_path = os.path.join(os.path.dirname(args.file_path), os.path.basename(args.file_path))
-
-            temp_zip_path = shutil.make_archive(
-                base_name=zip_base_path,
-                format='zip',
-                root_dir=parent_dir,
-                base_dir=base_name
-            )
-            # --- FIN DE LA CORRECCIÓN ---
-            
-            final_zip_path = temp_zip_path.replace('.zip', FOLDER_PACKAGE_EXTENSION)
-            os.rename(temp_zip_path, final_zip_path)
-            temp_zip_path = final_zip_path
-            
+            temp_zip_path = _pack_folder(file_to_send)
             file_to_send = temp_zip_path
             print(f"Carpeta comprimida en: {file_to_send}")
 
-        session_name = args.name if args.name else os.path.basename(args.file_path)
+        session_name = args.name if args.name else os.path.basename(os.path.abspath(args.file_path))
         
         clients_connected = []
         prompt_message = f"\n>>> Para iniciar la transmisión para todos, pulsa Enter... "
@@ -116,10 +110,11 @@ def run_cli_sender(args, config):
             while sender.is_active:
                 time.sleep(1)
 
-            print("\nOperación finalizada.")
+            return 0 if sender.delivery_confirmed else 1
 
         except KeyboardInterrupt:
             print("\nOperación cancelada por el usuario.")
+            return 130
         finally:
             sender.stop_session()
             
@@ -135,7 +130,6 @@ def run_cli_receiver(args, config):
     sessions_lock = threading.Lock()
     download_complete_event = threading.Event()
     download_status = "pending"
-    final_metadata = {} # --- CORREGIDO: Para almacenar los metadatos finales ---
 
     def _add_session(details):
         with sessions_lock:
@@ -145,11 +139,9 @@ def run_cli_receiver(args, config):
         with sessions_lock:
             active_sessions.pop(session_id, None)
 
-    # --- CORREGIDO: La callback ahora acepta metadata ---
     def _on_cli_download_complete(status, metadata):
-        nonlocal download_status, final_metadata
+        nonlocal download_status
         download_status = status
-        final_metadata = metadata if metadata else {}
         download_complete_event.set()
 
     receiver = Receiver(config, _cli_print_progress, lambda msg: print(f"\n[Estado] {msg}"), _on_cli_download_complete)
@@ -157,6 +149,8 @@ def run_cli_receiver(args, config):
     
     try:
         receiver.start_listening()
+        if not receiver.is_listening:
+            return 1
         print("Buscando sesiones en la red (Ctrl+C para salir)...")
         
         chosen_session = None
@@ -176,7 +170,7 @@ def run_cli_receiver(args, config):
             try:
                 choice = input("\nElige el número de la sesión a descargar (o 'q' para salir): ")
                 if choice.lower() == 'q':
-                    return
+                    return 0
                 choice_idx = int(choice) - 1
                 if 0 <= choice_idx < len(sorted_sessions):
                     session_info = sorted_sessions[choice_idx]
@@ -204,48 +198,34 @@ def run_cli_receiver(args, config):
                 response = handshake_sock.recv(1024)
                 if response == b'ACK_MULTI':
                     print("Conectado al lobby. Esperando que el emisor inicie la transmisión...")
-                    handshake_sock.settimeout(None)
+                    handshake_sock.settimeout(600)
                     start_signal = handshake_sock.recv(1024)
                     if start_signal != b'START':
                         raise ConnectionAbortedError("Señal de inicio inválida.")
                 elif response != b'ACK_SINGLE':
                     raise ConnectionAbortedError("Respuesta de handshake desconocida.")
             
-            receiver.join_session(chosen_session, output_dir)
+                receiver.join_session(chosen_session, output_dir, handshake_sock)
             print("¡Conexión exitosa! Esperando datos...")
             
             download_complete_event.wait()
             
             if download_status == "completed":
                 print("\n¡Descarga completada y verificada con éxito!")
-                
-                # --- CORREGIDO: Usar el nombre de archivo de los metadatos finales ---
-                file_name = final_metadata.get('file_name')
-                if file_name and file_name.endswith(FOLDER_PACKAGE_EXTENSION):
-                    file_path = os.path.join(output_dir, file_name)
-                    print("Paquete de carpeta detectado. Descomprimiendo...")
-                    try:
-                        with zipfile.ZipFile(file_path, 'r') as zip_ref:
-                            zip_ref.extractall(output_dir)
-                        os.remove(file_path) # Limpiar el archivo zip
-                        print("¡Carpeta descomprimida correctamente!")
-                    except (zipfile.BadZipFile, OSError) as e:
-                        print(f"Error al descomprimir la carpeta: {e}")
-
-            elif download_status == "failed_verification":
-                print("\n¡ERROR! El archivo recibido estaba corrupto y ha sido eliminado.")
-            else:
-                print("\nLa descarga fue cancelada.")
+                return 0
+            return 1
 
         except (socket.timeout, ConnectionRefusedError, OSError, ConnectionAbortedError) as e:
             print(f"\nError de Conexión: No se pudo contactar al emisor. {e}")
 
     except KeyboardInterrupt:
         print("\nOperación cancelada por el usuario.")
+        return 130
     finally:
         if service_browser: service_browser.stop()
         if receiver: receiver.stop_listening()
         print("Cerrando la aplicación CLI.")
+    return 1
 
 # --- FIN: LÓGICA Y FUNCIONES AUXILIARES PARA EL MODO CLI ---
 
@@ -599,6 +579,7 @@ class PyCastApp:
         
         path = files[0]
         if os.path.isfile(path):
+            self._cleanup_temp_files()
             self.selected_file_path.set(path)
             self.session_name.set(os.path.basename(path))
             self._set_sender_ui_state('ready')
@@ -614,28 +595,8 @@ class PyCastApp:
         self._cleanup_temp_files()
         
         try:
-            # --- CORRECCIÓN PARA INCLUIR CARPETA RAÍZ EN EL ZIP ---
-            # Se usan rutas absolutas para que shutil.make_archive funcione correctamente
-            # independientemente del directorio de trabajo actual.
-            folder_to_zip = os.path.abspath(folder_path)
-            base_name = os.path.basename(folder_to_zip)
-            parent_dir = os.path.dirname(folder_to_zip)
-            
-            # El nombre base del archivo zip se genera en el directorio original para evitar conflictos.
-            zip_base_path = os.path.join(os.path.dirname(folder_path), os.path.basename(folder_path))
-
-            temp_zip_path = shutil.make_archive(
-                base_name=zip_base_path,
-                format='zip',
-                root_dir=parent_dir,
-                base_dir=base_name
-            )
-            # --- FIN DE LA CORRECCIÓN ---
-            
-            final_zip_path = temp_zip_path.replace('.zip', FOLDER_PACKAGE_EXTENSION)
-            os.rename(temp_zip_path, final_zip_path)
-
-            self.temp_send_file_path = final_zip_path
+            folder_path = os.path.abspath(folder_path)
+            self.temp_send_file_path = _pack_folder(folder_path)
 
             def _update_gui_after_zip():
                 self.selected_file_path.set(folder_path)
@@ -666,13 +627,14 @@ class PyCastApp:
             self.multiclient_checkbox.config(state="normal")
             self.action_btn.config(text=action_text, state="disabled")
             self._update_status("Selecciona un archivo o carpeta para enviar.")
-        elif state == 'ready':
+        elif state in ('ready', 'finished'):
             self.session_name_entry.config(state="normal")
             self.select_file_btn.config(state="normal")
             self.select_folder_btn.config(state="normal")
             self.multiclient_checkbox.config(state="normal")
             self.action_btn.config(text=action_text, state="normal")
-            self._update_status("Listo para enviar. Pulsa el botón para empezar.")
+            if state == 'ready':
+                self._update_status("Listo para enviar. Pulsa el botón para empezar.")
         elif state == 'lobby':
             self.session_name_entry.config(state="disabled")
             self.select_file_btn.config(state="disabled")
@@ -708,7 +670,6 @@ class PyCastApp:
             self.sender = None
             self._set_sender_ui_state('ready')
             self._update_progress(0, 0)
-            self._cleanup_temp_files()
             for i in self.clients_tree.get_children(): self.clients_tree.delete(i)
             return
 
@@ -726,12 +687,21 @@ class PyCastApp:
         is_multiclient = self.multiclient_mode_var.get()
 
         def setup_and_run_sender():
-            self.sender = Sender(
+            sender = Sender(
                 file_to_send, session_name, self.config,
                 self._update_progress, self._update_status,
                 self._add_client_to_list, self._remove_client_from_list
             )
-            self.sender.start_session(multiclient=is_multiclient)
+            self.sender = sender
+            sender.start_session(multiclient=is_multiclient)
+            while sender.is_active:
+                time.sleep(0.2)
+
+            def reset_sender():
+                if self.sender is sender:
+                    self.sender = None
+                    self._set_sender_ui_state('finished')
+            self.root.after(0, reset_sender)
 
         if is_multiclient: self._set_sender_ui_state('lobby')
         else:
@@ -813,9 +783,6 @@ class PyCastApp:
                 self.last_bytes_processed = bytes_processed
             elif self.last_bytes_processed == 0:
                 self.progress_text.set(f"{percentage:.1f}%")
-            
-            if bytes_processed == total_bytes and total_bytes > 0:
-                 self._cleanup_temp_files()
 
         self.root.after(0, task)
 
@@ -841,6 +808,8 @@ class PyCastApp:
         self.receiver = Receiver(self.config, self._update_progress, self._update_status, self._on_download_complete)
         self.service_browser = PyCastServiceBrowser(self._add_session, self._remove_session, self._update_session)
         self.receiver.start_listening()
+        if not self.receiver.is_listening:
+            self.join_btn.config(state="disabled")
         
     # --- CORREGIDO: El callback ahora acepta metadata ---
     def _on_download_complete(self, status, metadata):
@@ -850,17 +819,10 @@ class PyCastApp:
                 self.progress_text.set("¡Descarga completa!")
                 final_status_msg = "¡Descarga completa! Listo para una nueva descarga."
 
-                # --- CORREGIDO: Usar el nombre de archivo de los metadatos recibidos ---
-                file_name = metadata.get('file_name')
-                if file_name and file_name.endswith(FOLDER_PACKAGE_EXTENSION):
-                    session_name = metadata.get('session_name', 'paquete')
-                    final_status_msg = f"Paquete '{session_name}' recibido. Descomprimiendo..."
-                    self._update_status(final_status_msg)
-                    file_path = os.path.join(self.selected_folder_path.get(), file_name)
-                    threading.Thread(target=self._decompress_folder, args=(file_path,), daemon=True).start()
-                else:
-                    self._update_status(final_status_msg)
-
+                self._update_status(final_status_msg)
+            elif status == "failed":
+                self.progress_var.set(0)
+                self.progress_text.set("Descarga fallida")
             elif status == "cancelled":
                 self.progress_var.set(0)
                 self.progress_text.set("Descarga cancelada")
@@ -876,23 +838,6 @@ class PyCastApp:
             if self.join_btn and self.join_btn.winfo_exists():
                 self.join_btn.config(state='normal')
         self.root.after(0, task)
-
-    def _decompress_folder(self, zip_path):
-        """Descomprime una carpeta recibida y limpia el archivo zip."""
-        try:
-            if not os.path.exists(zip_path): return
-            
-            destination_folder = os.path.dirname(zip_path)
-            with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                zip_ref.extractall(destination_folder)
-            
-            os.remove(zip_path)
-            self.root.after(0, lambda: self._update_status("¡Carpeta recibida con éxito!"))
-
-        except (zipfile.BadZipFile, OSError) as e:
-            self.root.after(0, lambda: self._update_status(f"Error al descomprimir: {e}"))
-            messagebox.showerror("Error de Descompresión", f"Ocurrió un error al descomprimir la carpeta: {e}", parent=self.root)
-
 
     def _add_session(self, details):
         if self.sessions_tree and self.sessions_tree.winfo_exists():
@@ -943,14 +888,14 @@ class PyCastApp:
                 response = handshake_sock.recv(1024)
                 if response == b'ACK_MULTI':
                     self._update_status("Conectado. Esperando que el emisor inicie...")
-                    handshake_sock.settimeout(None)
+                    handshake_sock.settimeout(600)
                     start_signal = handshake_sock.recv(1024)
                     if start_signal != b'START':
                         raise ConnectionAbortedError("Señal de inicio inválida.")
                 elif response != b'ACK_SINGLE':
                     raise ConnectionAbortedError("Respuesta de handshake desconocida.")
             
-            self.receiver.join_session(session_info, destination_folder)
+                self.receiver.join_session(session_info, destination_folder, handshake_sock)
 
         except (socket.timeout, ConnectionRefusedError, OSError, ConnectionAbortedError) as e:
             messagebox.showerror("Error de Conexión", f"No se pudo contactar al emisor: {e}", parent=self.root)
@@ -1009,9 +954,9 @@ Ejemplos de uso:
         print("La configuración de red desde config.json se usará para la CLI.")
         config = load_config()
         if args.command == 'send':
-            run_cli_sender(args, config)
+            sys.exit(run_cli_sender(args, config))
         elif args.command == 'receive':
-            run_cli_receiver(args, config)
+            sys.exit(run_cli_receiver(args, config))
     else:
         main_window = TkinterDnD.Tk()
         app = PyCastApp(main_window)
